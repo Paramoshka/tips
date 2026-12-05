@@ -11,6 +11,8 @@ Open the file you need, copy commands, and adapt as needed.
   - `OpenWRT/openwrt-build-x86-docker-en.md` — Build OpenWrt x86_64 + packages in Docker (EN).
   - `OpenWRT/openwrt-xray-core-install-en.md` — Install xray-core on OpenWrt (EN).
   - `OpenWRT/vless2xray-en.md` — VLESS URL to Xray config (EN).
+  - `OpenWRT/naiveproxy-server-client-ru.md` — NaiveProxy server (Caddy/systemd) + OpenWrt client (procd): install, autostart, updates (RU).
+  - `OpenWRT/naiveproxy-server-client-en.md` — NaiveProxy server (Caddy/systemd) + OpenWrt client (procd): install, autostart, updates (EN).
 - Rust
   - `rust/pattern-matching.md` — cheatsheet for pattern matching in Rust.
 - Go
