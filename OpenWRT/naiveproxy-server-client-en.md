@@ -188,14 +188,20 @@ Traffic is marked (by pbr policies matching IP/MAC/domain, or by your own rules)
 
 `/etc/naiveproxy/pbr-redirect.nft` — bare rules, fw4 inserts them into its own table:
 
-```
+```sh
+mkdir -p /etc/naiveproxy
+cat > /etc/naiveproxy/pbr-redirect.nft <<'NFT'
 iifname "br-lan" \
 meta nfproto ipv4 \
 meta mark & 0x00ff0000 == 0x00020000 \
+ip daddr != 192.168.1.0/24 \
 meta l4proto tcp \
 counter redirect to :1081 \
 comment "naive_pbr_redirect"
+NFT
 ```
+
+The `ip daddr != 192.168.1.0/24` line (your LAN) is essential protection: otherwise marked traffic to the router and LAN hosts also goes into naive, and the server-side forwardproxy denies private networks by default (`10/8`, `127/8`, `172.16/12`, `192.168/16`) — the device would lose access to router management and the local network. An alternative is a pbr policy that excludes local destinations.
 
 Include in `/etc/config/firewall` — the rule lands at the top of the `dstnat` chain of table `inet fw4`, before fw4's own rules:
 
@@ -231,14 +237,18 @@ Simpler, but redirects all TCP from LAN. On fw4 (22.03+) first `opkg install ipt
 cat > /etc/naive-redir.sh <<'SH'
 SRV_IP="203.0.113.10"      # VPS IP
 LAN_NET="192.168.1.0/24"   # your LAN
+LAN_IF="br-lan"
 PORT=1081
 
-iptables -t nat -A PREROUTING -d "$SRV_IP" -j RETURN   # direct to the server, no loop
-iptables -t nat -A PREROUTING -p udp --dport 53 -j REDIRECT --to-ports "$PORT"
-iptables -t nat -A PREROUTING -d "$LAN_NET" -j RETURN  # leave LAN -> LAN/router alone
-iptables -t nat -A PREROUTING -p tcp -j REDIRECT --to-ports "$PORT"
+# -C || -A: rules are not duplicated on firewall restarts
+r() { iptables -t nat -C "$@" 2>/dev/null || iptables -t nat -A "$@"; }
+r PREROUTING -i "$LAN_IF" -d "$SRV_IP" -j RETURN   # direct to the server, no loop
+r PREROUTING -i "$LAN_IF" -p udp --dport 53 -j REDIRECT --to-ports "$PORT"
+r PREROUTING -i "$LAN_IF" -d "$LAN_NET" -j RETURN  # leave LAN -> LAN/router alone
+r PREROUTING -i "$LAN_IF" -p tcp -j REDIRECT --to-ports "$PORT"
 SH
 
+# run once:
 uci add firewall include
 uci set firewall.@include[-1].type='script'
 uci set firewall.@include[-1].path='/etc/naive-redir.sh'
@@ -247,6 +257,8 @@ uci commit firewall
 ```
 
 On fw3 (21.02) put the same lines into `/etc/firewall.user` instead of an include.
+
+Note: the udp/53 redirect also intercepts queries to the router's dnsmasq — local names (`router.lan`, DHCP hosts) will not resolve and dnsmasq filters are bypassed. That is the price of remote resolution; if you need local DNS, add a RETURN for udp/53 to the router's address before it (those queries then go the normal way, outside the proxy).
 
 Notes (both variants):
 - IPv4 only. The router's own traffic (OUTPUT chain) is not redirected — see USAGE.txt for examples.

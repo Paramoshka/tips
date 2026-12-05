@@ -188,14 +188,20 @@ logread -e naive
 
 `/etc/naiveproxy/pbr-redirect.nft` — голые правила, fw4 вставит их внутрь своей таблицы:
 
-```
+```sh
+mkdir -p /etc/naiveproxy
+cat > /etc/naiveproxy/pbr-redirect.nft <<'NFT'
 iifname "br-lan" \
 meta nfproto ipv4 \
 meta mark & 0x00ff0000 == 0x00020000 \
+ip daddr != 192.168.1.0/24 \
 meta l4proto tcp \
 counter redirect to :1081 \
 comment "naive_pbr_redirect"
+NFT
 ```
+
+Строка `ip daddr != 192.168.1.0/24` (ваша LAN) — обязательная защита: иначе маркированный трафик к роутеру и LAN-хостам тоже уйдёт в naive, а серверный forwardproxy по умолчанию запрещает приватные сети (`10/8`, `127/8`, `172.16/12`, `192.168/16`) — устройство потеряет доступ к управлению роутером и локальной сети. Альтернатива — политика pbr, исключающая локальные назначения.
 
 Include в `/etc/config/firewall` — правило встаёт в начало цепочки `dstnat` таблицы `inet fw4`, до правил самого fw4:
 
@@ -231,14 +237,18 @@ iifname "br-lan" ip saddr 192.168.1.50 meta mark set (meta mark & 0xff00ffff) | 
 cat > /etc/naive-redir.sh <<'SH'
 SRV_IP="203.0.113.10"      # IP VPS
 LAN_NET="192.168.1.0/24"   # ваша LAN
+LAN_IF="br-lan"
 PORT=1081
 
-iptables -t nat -A PREROUTING -d "$SRV_IP" -j RETURN   # к серверу напрямую, без петли
-iptables -t nat -A PREROUTING -p udp --dport 53 -j REDIRECT --to-ports "$PORT"
-iptables -t nat -A PREROUTING -d "$LAN_NET" -j RETURN  # LAN -> LAN/роутер не трогаем
-iptables -t nat -A PREROUTING -p tcp -j REDIRECT --to-ports "$PORT"
+# -C || -A: правила не дублируются при рестартах firewall
+r() { iptables -t nat -C "$@" 2>/dev/null || iptables -t nat -A "$@"; }
+r PREROUTING -i "$LAN_IF" -d "$SRV_IP" -j RETURN   # к серверу напрямую, без петли
+r PREROUTING -i "$LAN_IF" -p udp --dport 53 -j REDIRECT --to-ports "$PORT"
+r PREROUTING -i "$LAN_IF" -d "$LAN_NET" -j RETURN  # LAN -> LAN/роутер не трогаем
+r PREROUTING -i "$LAN_IF" -p tcp -j REDIRECT --to-ports "$PORT"
 SH
 
+# выполнить один раз:
 uci add firewall include
 uci set firewall.@include[-1].type='script'
 uci set firewall.@include[-1].path='/etc/naive-redir.sh'
@@ -247,6 +257,8 @@ uci commit firewall
 ```
 
 На fw3 (21.02) вместо include — те же строки в `/etc/firewall.user`.
+
+Учти: редирект udp/53 перехватывает и запросы к dnsmasq роутера — локальные имена (`router.lan`, DHCP-хосты) резолвиться не будут, фильтры dnsmasq обходятся. Это цена удалённого резолвинга; если локальный DNS нужен, добавь перед ним RETURN для udp/53 к адресу роутера (тогда эти запросы пойдут обычным путём, мимо прокси).
 
 Заметки (оба варианта):
 - Правила только для IPv4. Трафик самого роутера (цепочка OUTPUT) не заворачивается — примеры есть в USAGE.txt.
