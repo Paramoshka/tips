@@ -5,7 +5,7 @@ Open the file you need, copy commands, and adapt as needed.
 
 **Contents**
 - AI coding agents
-  - [`scripts/ai/agent-box.zsh`](scripts/ai/agent-box.zsh) — Run Codex, Claude Code, or Pi in Docker from Zsh. Includes an optional Kubernetes MCP server with read-only access by default.
+  - [`scripts/ai/agent-box.zsh`](scripts/ai/agent-box.zsh) — Run Codex, Claude Code, or Pi in Docker from Zsh. Includes an optional Kubernetes MCP server with read-only access by default. [Setup and commands](scripts/ai/README.md)
 - OpenWrt
   - `OpenWRT/openwrt-extroot-usb-ru.md` — OpenWrt storage extension via Extroot (RU).
   - `OpenWRT/openwrt-extroot-usb-en.md` — OpenWrt storage extension via Extroot (EN).

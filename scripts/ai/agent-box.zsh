@@ -4,7 +4,6 @@
 # Run an HTTP proxy on the host gateway, or set AGENT_BOX_PROXY="" to disable it.
 : ${AGENT_BOX_NETWORK:=ai-network}
 : ${AGENT_BOX_PROXY=http://172.30.0.1:8080}
-_agent_box_mcp_name=k8s-example
 
 _agent_box_check_network() {
   if [[ $(docker network inspect -f '{{.Internal}}' "$1") != true ]]; then
@@ -46,31 +45,111 @@ DOCKERFILE
   done
 }
 
+_agent_box_xauth() {
+  emulate -L zsh
+  setopt PIPE_FAIL
+  # Only the temporary copy uses FamilyWild to match the container hostname.
+  : > "$1" || return 1
+  xauth nlist "$DISPLAY" | sed 's/^..../ffff/' | xauth -f "$1" nmerge - || return 1
+  [[ -s $1 ]]
+}
+
 _agent_box_run() {
   emulate -L zsh
   local tool=$1
   shift
-  local network=$AGENT_BOX_NETWORK
+  local network=${AGENT_BOX_NETWORK:-ai-network}
   local proxy=${AGENT_BOX_PROXY:-}
-  local bypass="localhost,127.0.0.1,::1,$_agent_box_mcp_name"
   local envfile="$HOME/.config/$tool-docker/env"
   local state="$tool-agent-home:/home/node"
   local project=${PWD:A}
   local -a flags=(-i)
   [[ -t 0 && -t 1 ]] && flags+=(-t)
-  if [[ $project == / || $project == ${HOME:A} ]]; then
+  # Plugin commands can run from home without mounting the entire directory.
+  if [[ $tool != pi && $1 == plugin && ( $project == / || $project == ${HOME:A} ) ]]; then
+    project=''
+  elif [[ $project == / || $project == ${HOME:A} ]]; then
     print -u2 'Run from a project directory. Mounting the root or home directory is disabled.'
     return 2
+  fi
+  local dir clipboard=0
+  local -a dirs agent_args
+  dirs=("$project")
+  while [[ $1 == --clipboard || $1 == --add-dir || $1 == --add-dir=* ]]; do
+    if [[ $1 == --clipboard ]]; then
+      clipboard=1
+      shift
+      continue
+    fi
+    if [[ $1 == --add-dir ]]; then
+      shift
+      dir=$1
+    else
+      dir=${1#--add-dir=}
+    fi
+    if [[ ! -d $dir ]]; then
+      print -u2 -- "Expected an existing directory after --add-dir: $dir"
+      return 2
+    fi
+    shift
+    dir=${dir:A}
+    if [[ $dir == / || $dir == ${HOME:A} || $dir == *:* ]]; then
+      print -u2 -- "Cannot mount directory: $dir"
+      return 2
+    fi
+    (( ${dirs[(Ie)$dir]} )) && continue
+    dirs+=("$dir")
+    flags+=(-v "$dir:$dir")
+    if [[ $tool == codex || $tool == claude ]]; then
+      agent_args+=(--add-dir "$dir")
+    fi
+  done
+  if [[ $tool == codex && $1 != plugin && -t 0 && -t 1 && ${AGENT_BOX_SCROLLBACK:-1} == 1 ]]; then
+    # Keep terminal scrollback available for mouse selection.
+    agent_args+=(-c 'tui.alternate_screen="never"')
   fi
   _agent_box_check_network "$network" || return 1
   if [[ $tool == pi ]]; then
     state='pi-agent-home:/home/node/.pi/agent'
   fi
-  # Keep the project path identical inside and outside the container.
-  flags+=(-v "${project}:${project}" -w "$project")
+  [[ -n $project ]] && flags+=(-v "${project}:${project}" -w "$project")
   [[ -f $envfile ]] && flags+=(--env-file "$envfile")
   [[ -d $HOME/.agents ]] && flags+=(-v "$HOME/.agents:/home/node/.agents:ro")
+  local -a command_args=("$tool")
+  if [[ $tool == claude || $tool == codex ]]; then
+    # Link read-only skills without hiding settings or plugins in the persistent volume.
+    local skill source_dir
+    local -a sources=("$HOME/.$tool/skills")
+    [[ $tool == claude ]] && sources+=("$HOME/.agents/skills")
+    local -A mounted
+    for source_dir in "${sources[@]}"; do
+      for skill in "$source_dir"/*(N-/); do
+        [[ -f $skill/SKILL.md && -z ${mounted[${skill:t}]} ]] || continue
+        mounted[${skill:t}]=1
+        flags+=(-v "${skill:A}:/opt/agent-box-skills/${skill:t}:ro")
+      done
+    done
+    command_args=(sh -ec '
+      dest="$HOME/.$1/skills"
+      mkdir -p "$dest"
+      for link in "$dest"/*; do
+        [ -L "$link" ] || continue
+        if [ "$(readlink "$link")" = "/opt/agent-box-skills/${link##*/}" ] && [ ! -e "$link" ]; then
+          rm -f "$link"
+        fi
+      done
+      for skill in /opt/agent-box-skills/*; do
+        [ -f "$skill/SKILL.md" ] || continue
+        link="$dest/${skill##*/}"
+        [ -e "$link" ] || [ -L "$link" ] || ln -s "$skill" "$link"
+      done
+      exec "$@"
+    ' agent-box "$tool")
+  fi
+  local bypass="localhost,127.0.0.1,::1" servers
   if [[ -n $proxy ]]; then
+    servers=$(_agent_box_servers) || return 1
+    [[ -z $servers ]] || bypass+=",${servers//$'\n'/,}"
     flags+=(
       -e HTTP_PROXY="$proxy" -e HTTPS_PROXY="$proxy"
       -e http_proxy="$proxy" -e https_proxy="$proxy"
@@ -78,23 +157,42 @@ _agent_box_run() {
     )
   fi
 
-  docker run --rm --init "${flags[@]}" \
-    --network "$network" --cap-drop=ALL --security-opt=no-new-privileges:true \
-    --memory=4g --pids-limit=256 \
-    -v "$state" -e TERM="${TERM:-xterm-256color}" \
-    -e NO_PROXY="$bypass" -e no_proxy="$bypass" \
-    "agent-box-${tool}:local" "$tool" "$@"
+  local auth_dir='' display_num socket
+  {
+    if (( clipboard )); then
+      if [[ ${DISPLAY#unix} != (:<->|:<->.<->) ]]; then
+        print -u2 'A local X11 or XWayland DISPLAY is required for --clipboard.'
+        return 2
+      fi
+      display_num=${DISPLAY#*:}
+      display_num=${display_num%%.*}
+      socket="/tmp/.X11-unix/X$display_num"
+      [[ -S $socket ]] || { print -u2 "Missing X11 socket: $socket"; return 1; }
+      command -v xauth >/dev/null || { print -u2 'Install xauth on the host.'; return 1; }
+      auth_dir=$(mktemp -d /tmp/agent-box-x11.XXXXXXXX) || return 1
+      _agent_box_xauth "$auth_dir/auth" || {
+        print -u2 "No X11 cookie for $DISPLAY. Check XAUTHORITY on the host."
+        return 1
+      }
+      # The host directory is private (0700). The container UID may differ.
+      chmod 644 "$auth_dir/auth" || return 1
+      flags+=(-e "DISPLAY=:${DISPLAY#*:}" -e XAUTHORITY=/run/agent-box.xauth
+        --mount "type=bind,src=$socket,dst=$socket,readonly"
+        --mount "type=bind,src=$auth_dir/auth,dst=/run/agent-box.xauth,readonly")
+    fi
+    docker run --rm --init "${flags[@]}" \
+      --network "$network" --cap-drop=ALL --security-opt=no-new-privileges:true \
+      --memory=4g --pids-limit=256 \
+      -v "$state" -e TERM="${TERM:-xterm-256color}" \
+      -e NO_PROXY="$bypass" -e no_proxy="$bypass" \
+      "agent-box-${tool}:local" "${command_args[@]}" "${agent_args[@]}" "$@"
+  } always {
+    [[ -z $auth_dir ]] || rm -rf -- "$auth_dir"
+  }
 }
 
 pi-box()     { _agent_box_run pi "$@" }
-codex-box() {
-  emulate -L zsh
-  # Keep terminal scrollback available for mouse selection.
-  if [[ -t 0 && -t 1 && ${AGENT_BOX_SCROLLBACK:-1} == 1 ]]; then
-    set -- -c 'tui.alternate_screen="never"' "$@"
-  fi
-  _agent_box_run codex "$@"
-}
+codex-box()  { _agent_box_run codex "$@" }
 claude-box() { _agent_box_run claude "$@" }
 codex-docker() { codex-box "$@" }
 
@@ -104,25 +202,28 @@ codex-docker() { codex-box "$@" }
 #   mcp-list
 #   mcp-stop
 
-_agent_box_mcp_id() {
-  docker ps -q --filter "name=^/$_agent_box_mcp_name$" --filter "label=agent-box.mcp=$_agent_box_mcp_name"
+_agent_box_valid_name() {
+  emulate -L zsh
+  setopt EXTENDED_GLOB
+  [[ $1 == [a-z0-9][a-z0-9-]# && $1 != *- && $1 != all && ${#1} -le 59 ]]
 }
 
-mcp-register() {
+_agent_box_servers() {
   emulate -L zsh
-  local tool=$1 name=$_agent_box_mcp_name id
+  local rows name label
+  rows=$(docker ps --filter "network=$AGENT_BOX_NETWORK" --filter label=agent-box.mcp \
+    --format '{{.Names}} {{.Label "agent-box.mcp"}}') || return 1
+  while read -r name label; do
+    [[ $name == k8s-* && $label == "$name" ]] || continue
+    _agent_box_valid_name "${name#k8s-}" || continue
+    print -r -- "$name"
+  done <<< "$rows"
+  return 0
+}
+
+_agent_box_register_one() {
+  local tool=$1 name=$2
   local url="http://${name}:8080/mcp"
-  case $tool in
-    codex|claude|pi) ;;
-    *) print -u2 'Usage: mcp-register codex|claude|pi'; return 2 ;;
-  esac
-
-  id=$(_agent_box_mcp_id) || return 1
-  if [[ -z $id ]]; then
-    print -u2 "Start $name with mcp-start first."
-    return 1
-  fi
-
   case $tool in
     codex) codex-box mcp add "$name" --url "$url" ;;
     pi) pi-box mcp add "$name" --url "$url" ;;
@@ -136,31 +237,54 @@ mcp-register() {
   esac
 }
 
+mcp-register() {
+  emulate -L zsh
+  local servers name failed=0
+  [[ $1 == (codex|claude|pi) ]] || { print -u2 'Usage: mcp-register codex|claude|pi'; return 2; }
+  servers=$(_agent_box_servers) || return 1
+  [[ -n $servers ]] || { print -u2 'Start an MCP server first.'; return 1; }
+  for name in "${(@f)servers}"; do
+    _agent_box_register_one "$1" "$name" || failed=1
+  done
+  return "$failed"
+}
+
 mcp-list() {
-  docker ps -a --filter "label=agent-box.mcp=$_agent_box_mcp_name" \
+  docker ps -a --filter "network=$AGENT_BOX_NETWORK" --filter label=agent-box.mcp \
     --format 'table {{.Names}}\t{{.Status}}\t{{.Networks}}'
 }
 
 mcp-stop() {
   emulate -L zsh
-  (( $# == 0 )) || { print -u2 'Usage: mcp-stop'; return 2; }
-  local id
-  id=$(_agent_box_mcp_id) || return 1
-  if [[ -n $id ]]; then
-    docker stop "$id"
-  else
-    print "$_agent_box_mcp_name is already stopped."
+  local target=${1-example} servers name id failed=0
+  if (( $# > 1 )) || { [[ $target != all ]] && ! _agent_box_valid_name "$target"; }; then
+    print -u2 'Usage: mcp-stop [name|all]'
+    return 2
   fi
+  servers=$(_agent_box_servers) || return 1
+  for name in "${(@f)servers}"; do
+    [[ -n $name && ( $target == all || $name == "k8s-$target" ) ]] || continue
+    id=$(docker ps -q --filter "network=$AGENT_BOX_NETWORK" --filter "name=^/$name$" \
+      --filter "label=agent-box.mcp=$name") || return 1
+    [[ -z $id ]] || docker stop "$id" || failed=1
+  done
+  return "$failed"
 }
 
 mcp-start() (
   emulate -L zsh
   setopt ERR_EXIT PIPE_FAIL
   umask 077
-  local mode=readonly resolve=no arg
+  local mode=readonly resolve=no arg instance=example
   local -a positional=()
-  for arg in "$@"; do
+  while (( $# )); do
+    arg=$1
+    shift
     case $arg in
+      --name)
+        _agent_box_valid_name "$1" || { print -u2 'Invalid MCP name. See README.md.'; return 2; }
+        instance=$1
+        shift ;;
       --insecure) mode=insecure ;;
       --resolve-auth) resolve=yes ;;
       --*) print -u2 "Unknown option: $arg"; return 2 ;;
@@ -169,10 +293,10 @@ mcp-start() (
   done
   set -- "${positional[@]}"
   if (( $# < 1 || $# > 2 )) || [[ -z $1 ]]; then
-    print -u2 'Usage: mcp-start <kubeconfig> [context] [--insecure] [--resolve-auth]'
+    print -u2 'Usage: mcp-start [--name NAME] <kubeconfig> [context] [--insecure] [--resolve-auth]'
     return 2
   fi
-  local name=$_agent_box_mcp_name network=$AGENT_BOX_NETWORK
+  local name="k8s-$instance" network=$AGENT_BOX_NETWORK
   local image=${AGENT_BOX_K8S_IMAGE:-ghcr.io/containers/kubernetes-mcp-server:latest}
   local egress="agent-box-${name}-egress" tmp id='' ready=no
   local kubeconfig=${1:a}
