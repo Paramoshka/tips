@@ -109,6 +109,14 @@ The default mode is read-only and blocks Kubernetes Secrets. Each server has its
 
 - Use `--resolve-auth` only with trusted kubeconfigs. It can execute a local authentication plugin or read a token file. Restart the server when temporary credentials expire.
 - **`--insecure` enables writes and Secret access** within the kubeconfig permissions. The destructive-operation filter remains enabled.
+- **`--full-access` disables both the read-only and destructive-operation filters.** All clients on the shared network can use the server to modify and delete resources, execute commands in pods and access Secrets within the permissions of the selected Kubernetes identity.
+
+Choose only one access flag. For a temporary test, use a dedicated context with limited permissions. Stop the test server afterwards and reconnect your client to refresh its tool list.
+
+```zsh
+mcp-start --name test ~/.kube/config test-context --full-access
+mcp-stop test
+```
 
 ```zsh
 mcp-stop secondary    # stop one named server

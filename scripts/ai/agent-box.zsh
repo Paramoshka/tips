@@ -285,7 +285,12 @@ mcp-start() (
         _agent_box_valid_name "$1" || { print -u2 'Invalid MCP name. See README.md.'; return 2; }
         instance=$1
         shift ;;
-      --insecure) mode=insecure ;;
+      --insecure|--full-access)
+        if [[ $mode != readonly && $mode != ${arg#--} ]]; then
+          print -u2 'Choose either --insecure or --full-access.'
+          return 2
+        fi
+        mode=${arg#--} ;;
       --resolve-auth) resolve=yes ;;
       --*) print -u2 "Unknown option: $arg"; return 2 ;;
       *) positional+=("$arg") ;;
@@ -293,7 +298,7 @@ mcp-start() (
   done
   set -- "${positional[@]}"
   if (( $# < 1 || $# > 2 )) || [[ -z $1 ]]; then
-    print -u2 'Usage: mcp-start [--name NAME] <kubeconfig> [context] [--insecure] [--resolve-auth]'
+    print -u2 'Usage: mcp-start [--name NAME] <kubeconfig> [context] [--insecure|--full-access] [--resolve-auth]'
     return 2
   fi
   local name="k8s-$instance" network=$AGENT_BOX_NETWORK
@@ -315,7 +320,9 @@ mcp-start() (
     rm -f -- "$tmp/kube" "$tmp/override.toml"
     rmdir -- "$tmp"
   ' EXIT
-  if [[ $mode == insecure ]]; then
+  if [[ $mode == full-access ]]; then
+    print -u2 "Warning! All clients on $network can use $name to delete resources, execute commands in pods and access Secrets within kubeconfig permissions."
+  elif [[ $mode == insecure ]]; then
     print -u2 "Warning: $name allows writes and Secret access within kubeconfig permissions."
   fi
   # Export one context with embedded certificates.
@@ -407,9 +414,13 @@ bind_address = "0.0.0.0"
 kubeconfig = "/run/agent-box/kube"
 cluster_provider_strategy = "kubeconfig"
 toolsets = ["core"]
-disable_destructive = true
 TOML
-  if [[ $mode == insecure ]]; then
+  if [[ $mode == full-access ]]; then
+    print -r -- 'disable_destructive = false' >> "$tmp/override.toml"
+  else
+    print -r -- 'disable_destructive = true' >> "$tmp/override.toml"
+  fi
+  if [[ $mode == insecure || $mode == full-access ]]; then
     print -r -- 'read_only = false' >> "$tmp/override.toml"
   else
     cat >> "$tmp/override.toml" <<'TOML'
